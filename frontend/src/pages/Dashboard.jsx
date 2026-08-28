@@ -28,8 +28,8 @@ export default function Dashboard() {
         api.health()
             .then(() => setBackendOk(true))
             .catch(() => setBackendOk(false));
-        api.getFileList()
-            .then((r) => setDocCount(r.files?.length ?? 0))
+        api.listDocuments()
+            .then((r) => setDocCount(r.documents?.length ?? 0))
             .catch(() => setDocCount(0));
     }, []);
 
@@ -113,7 +113,7 @@ export default function Dashboard() {
                 <div className="card mt-4 dash-arch">
                     <h2 className="section-title" style={{ marginBottom: "1.5rem" }}>Agent Architecture</h2>
                     <div className="arch-flow">
-                        {["Orchestrator", "Clause Extraction", "Risk Engine", "Negotiation AI", "Q&A RAG", "Summariser"].map(
+                        {["Intent Router", "Clause Extraction", "Risk Engine", "Negotiation AI", "Q&A RAG", "Report"].map(
                             (a, i, arr) => (
                                 <div key={a} className="arch-item">
                                     <div className="arch-node">{a}</div>

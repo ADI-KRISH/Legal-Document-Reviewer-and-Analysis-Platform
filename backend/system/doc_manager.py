@@ -1,87 +1,124 @@
-from langchain_text_splitters import RecursiveCharacterTextSplitter,MarkdownHeaderTextSplitter
-from chromadb import PersistentClient
-from langchain_openai import OpenAIEmbeddings, ChatOpenAI
-from langchain_core.documents import Document
-from dotenv import load_dotenv, find_dotenv
+"""
+doc_manager.py — The ingestion lane.
+
+Expensive work happens ONCE, behind the upload, so the query path only reads
+pre-computed artifacts:
+
+    fetch -> parse -> chunk -> embed -> clause-extract -> persist
+
+Clause extraction runs here, not on the query path. It is the slow,
+dependency-heavy LLM step; doing it at upload means every later query reads
+clauses from Postgres instead of re-calling the model, and every downstream
+agent reasons over the same structured clauses.
+
+Each stage is recorded in Postgres, so a retry after a crash skips completed
+work instead of restarting from zero. Parsing failures surface as FAILED —
+never a silently partial document.
+"""
+
+import logging
 import os
-import hashlib
 import tempfile
-import fitz as fz
-import pymupdf4llm as pmp
-# Portable path: system/ -> project root -> backend/db/chroma_storage
-_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CHROMA_PATH = os.path.join(_PROJECT_ROOT, "backend", "db", "chroma_storage")
-COLLECTION_NAME = "Legal_Docs"
-load_dotenv(find_dotenv())
+
+from Database.vector_db import get_vector_db
+from system.chunking import chunk_markdown
+from system.db import repository as repo
+from system.db.models import ProcessingStatus
+from system.envelope import is_ok
+
+log = logging.getLogger("ingestion")
+
+STAGE_PARSED = "parsed"
+STAGE_INDEXED = "indexed"
+STAGE_EXTRACTED = "extracted"
+
+
 class Document_Processor:
     def __init__(self):
-        self.embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
-        self.vector_store = PersistentClient(path=CHROMA_PATH)
-        self.collection  = self.vector_store.get_or_create_collection(name=COLLECTION_NAME)
-        self.text_splitter = RecursiveCharacterTextSplitter(
-            separators=["\n\n", "\n", ".", " "],
-            chunk_size=1000,
-            chunk_overlap=200,
-            length_function=len,
-        )
-        self.headers_to_split_on = [
-                ("#", "Giant_Font_Text"),   
-                ("##", "Medium_Font_Text"),   
-                ("###", "Tiny_Bold_Text")        
-            ]
-        self.markdown_splitter = MarkdownHeaderTextSplitter(
-            headers_to_split_on=self.headers_to_split_on,
-            strip_headers=True,
-        )
-    def store_data(self, file_name: str, bucket_name: str, s3_client):
+        self.vector_db = get_vector_db()
+
+    def parse_to_markdown(self, data: bytes, filename: str) -> str:
+        """PDF/DOCX -> markdown, preserving headings and section numbering."""
+        suffix = os.path.splitext(filename)[1].lower() or ".pdf"
+        tmp_path = None
         try:
-            print(f"[store_data] Fetching '{file_name}' from bucket '{bucket_name}'...")
-            response = s3_client.get_object(Bucket=bucket_name, Key=file_name)
-            body = response['Body'].read()
-            print(f"[store_data] Downloaded {len(body)} bytes. Converting to markdown...")
-            
-            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-                tmp.write(body)
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+                tmp.write(data)
                 tmp_path = tmp.name
+            import pymupdf4llm
 
-            markdown = pmp.to_markdown(tmp_path)
-            markdown_docs = self.markdown_splitter.split_text(markdown)
-            os.unlink(tmp_path)  
+            return pymupdf4llm.to_markdown(tmp_path)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
-            print(f"[store_data] Markdown length: {len(markdown_docs)} chunks. Splitting...")
-            joined_markdown = "\n\n".join([doc.page_content for doc in markdown_docs])
-            split_markdown = self.text_splitter.split_text(joined_markdown)
-            print(f"[store_data] Got {len(split_markdown)} chunks. Storing in ChromaDB...")
+    def ingest(self, document_id: str, s3_client, bucket: str) -> dict:
+        """
+        Run the full ingestion pipeline for one contract.
 
-            file_hash = hashlib.md5(file_name.encode()).hexdigest()[:8]
+        Returns a small result dict. Any failure sets status FAILED with the
+        reason recorded, so the query lane never answers over a broken document.
+        """
+        contract = repo.get_contract(document_id)
+        if contract is None:
+            return {"ok": False, "error": "unknown document_id " + str(document_id)}
 
-            try:
-                existing = self.collection.get(where={"source": file_name})
-                if existing["ids"]:
-                    self.collection.delete(ids=existing["ids"])
-                    print(f"[store_data] Deleted {len(existing['ids'])} old chunks for '{file_name}'")
-            except Exception:
-                pass
+        file_hash = contract["file_hash"]
+        repo.set_status(document_id, ProcessingStatus.PROCESSING)
+        log.info("ingest_start", extra={"document_id": document_id})
 
-            for i, chunk in enumerate(split_markdown):
-                self.collection.add(
-                    ids=[f"{file_hash}_chunk_{i}"],
-                    documents=[chunk],
-                    metadatas=[{"chunk_index": i, "source": file_name}],
+        try:
+            # ── parse ────────────────────────────────────────────────────────
+            body = s3_client.get_object(Bucket=bucket, Key=contract["object_key"])["Body"].read()
+            markdown = self.parse_to_markdown(body, contract["filename"])
+            if not markdown or not markdown.strip():
+                raise ValueError("parsed document contains no text")
+            repo.mark_stage(document_id, STAGE_PARSED)
+
+            # ── chunk + embed ────────────────────────────────────────────────
+            if repo.stage_done(document_id, STAGE_INDEXED):
+                log.info("skip_stage", extra={"stage": STAGE_INDEXED})
+                chunk_count = self.vector_db.count(document_id)
+            else:
+                chunks = chunk_markdown(
+                    markdown, document_id=document_id, source=contract["filename"]
                 )
-            print(f"[ChromaDB]  Stored '{file_name}' with {len(split_markdown)} chunks.")
+                if not chunks:
+                    raise ValueError("chunking produced no chunks")
+                # Re-ingest replaces this document's vectors rather than duplicating.
+                self.vector_db.delete_document(document_id)
+                self.vector_db.add_chunks(chunks)
+                chunk_count = len(chunks)
+                repo.mark_stage(document_id, STAGE_INDEXED, chunk_count=chunk_count)
+                log.info("indexed", extra={"document_id": document_id, "chunks": chunk_count})
+
+            # ── clause extraction (once, here — never on the query path) ─────
+            if repo.stage_done(document_id, STAGE_EXTRACTED) and repo.load_clauses(file_hash):
+                log.info("skip_stage", extra={"stage": STAGE_EXTRACTED})
+            else:
+                from system.clause_extraction_agent import Clause_Extraction_Agent
+
+                env = Clause_Extraction_Agent().extract_clauses(document_id)
+                if not is_ok(env):
+                    raise RuntimeError("clause extraction failed: " + str(env.get("error")))
+                repo.save_clauses(file_hash, env["data"])
+                repo.mark_stage(document_id, STAGE_EXTRACTED)
+                log.info(
+                    "clauses_persisted",
+                    extra={
+                        "document_id": document_id,
+                        "clauses": len(env["data"].get("sections") or []),
+                    },
+                )
+
+            repo.set_status(document_id, ProcessingStatus.INDEXED)
+            log.info("ingest_complete", extra={"document_id": document_id})
+            return {"ok": True, "document_id": document_id, "chunks": chunk_count}
+
         except Exception as e:
-            import traceback
-            print(f"[store_data]  Error: {e}")
-            print(traceback.format_exc())
-    def get_info(self,file_name:str,query:str):
-        try :
-            response = self.collection.query(
-                query_texts = [query],
-                n_results = 5,
-                where = {"source" : file_name}
-            )
-            return response
-        except Exception as e:
-            print(f"Error getting info: {e}")
-            return None
+            log.exception("ingest_failed", extra={"document_id": document_id})
+            repo.set_status(document_id, ProcessingStatus.FAILED, error=str(e))
+            return {"ok": False, "document_id": document_id, "error": str(e)}

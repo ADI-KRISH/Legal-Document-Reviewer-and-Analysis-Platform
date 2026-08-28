@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  tests:
+    name: Unit tests (no network)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: pytest
+        working-directory: backend
+        # These stub every LLM and use SQLite, so they cost nothing and need no keys.
+        run: python -m pytest tests -q
+
+  evals:
+    name: Evals (regression gates)
+    runs-on: ubuntu-latest
+    # Evals make real model calls, so they run only when the parts that can
+    # regress accuracy actually change, and only where a key is available.
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: changed
+        name: Did agents, prompts, retrieval or chunking change?
+        run: |
+          FILES=$(git diff --name-only origin/${{ github.base_ref }}...HEAD)
+          echo "$FILES"
+          if echo "$FILES" | grep -qE 'backend/system/(agents|.*agent|chunking|dags|intent_router|guardrails)|Database/vector_db|evals/'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.changed.outputs.run == 'true'
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+        if: steps.changed.outputs.run == 'true'
+      - name: Run evals
+        if: steps.changed.outputs.run == 'true' && env.OPENAI_API_KEY != ''
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          EVAL_DOCUMENT_ID: ${{ vars.EVAL_DOCUMENT_ID }}
+        # run.py exits non-zero when a regression gate is breached:
+        #   retrieval recall@5 >= 0.80, citation validity >= 0.95,
+        #   false-answer rate <= 0.20, refusal correctness == 1.00
+        run: python -m evals.run --document-id "$EVAL_DOCUMENT_ID" --safety --risk
+      - name: Archive eval report
+        if: always() && steps.changed.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: evals/results/
+          if-no-files-found: ignore

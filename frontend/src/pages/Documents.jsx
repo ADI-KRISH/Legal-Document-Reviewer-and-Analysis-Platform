@@ -5,22 +5,47 @@ import { Header } from "../components/Header";
 import { LoadingSpinner } from "../components/LoadingSpinner";
 import "./Documents.css";
 
+const STATUS_STYLE = {
+    UPLOADED: { label: "Queued", color: "#f59e0b" },
+    PROCESSING: { label: "Processing", color: "#6366f1" },
+    INDEXED: { label: "Ready", color: "#22c55e" },
+    FAILED: { label: "Failed", color: "#ef4444" },
+};
+
 export default function Documents() {
     const navigate = useNavigate();
-    const [files, setFiles] = useState([]);
+    const [docs, setDocs] = useState([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
 
     const load = () => {
         setLoading(true);
-        api.getFileList()
-            .then((r) => { setFiles(r.files || []); setLoading(false); })
+        api.listDocuments()
+            .then((r) => { setDocs(r.documents || []); setLoading(false); })
             .catch((e) => { setError(e.message); setLoading(false); });
     };
 
     useEffect(load, []);
 
-    const ext = (name) => name.split(".").pop().toUpperCase();
+    // A document still ingesting will flip to Ready on its own; poll while any are in flight.
+    useEffect(() => {
+        const pending = docs.some((d) => d.status === "UPLOADED" || d.status === "PROCESSING");
+        if (!pending) return;
+        const t = setInterval(load, 5000);
+        return () => clearInterval(t);
+    }, [docs]);
+
+    const remove = async (documentId) => {
+        if (!window.confirm("Delete this document and all of its analysis?")) return;
+        try {
+            await api.deleteDocument(documentId);
+            load();
+        } catch (e) {
+            setError(e.message);
+        }
+    };
+
+    const ext = (name) => (name || "").split(".").pop().toUpperCase();
     const extColor = { PDF: "#ef4444", TXT: "#22c55e", DOC: "#6366f1", DOCX: "#818cf8" };
 
     return (
@@ -29,8 +54,8 @@ export default function Documents() {
             <div className="page fade-up">
                 <div className="flex-between mb-top">
                     <div>
-                        <span className="doc-count">{files.length}</span>
-                        <span style={{ color: "var(--text-2)", fontSize: "0.875rem" }}> document{files.length !== 1 ? "s" : ""}</span>
+                        <span className="doc-count">{docs.length}</span>
+                        <span style={{ color: "var(--text-2)", fontSize: "0.875rem" }}> document{docs.length !== 1 ? "s" : ""}</span>
                     </div>
                     <div className="flex gap-1">
                         <button className="btn btn-secondary btn-sm" onClick={load}>↻ Refresh</button>
@@ -46,7 +71,7 @@ export default function Documents() {
 
                 {error && <div className="alert alert-error">⚠️ {error}</div>}
 
-                {!loading && !error && files.length === 0 && (
+                {!loading && !error && docs.length === 0 && (
                     <div className="empty-state card">
                         <span style={{ fontSize: "3rem" }}>📂</span>
                         <h3>No documents yet</h3>
@@ -55,38 +80,45 @@ export default function Documents() {
                     </div>
                 )}
 
-                {!loading && files.length > 0 && (
+                {!loading && docs.length > 0 && (
                     <div className="doc-grid">
-                        {files.map((f) => (
-                            <div key={f} className="doc-card card">
-                                <div className="doc-card-header">
-                                    <div className="doc-ext-badge" style={{ background: (extColor[ext(f)] || "#6366f1") + "22", color: extColor[ext(f)] || "#818cf8" }}>
-                                        {ext(f)}
+                        {docs.map((d) => {
+                            const st = STATUS_STYLE[d.status] || { label: d.status, color: "#818cf8" };
+                            const ready = d.status === "INDEXED";
+                            return (
+                                <div key={d.document_id} className="doc-card card">
+                                    <div className="doc-card-header">
+                                        <div className="doc-ext-badge" style={{ background: (extColor[ext(d.filename)] || "#6366f1") + "22", color: extColor[ext(d.filename)] || "#818cf8" }}>
+                                            {ext(d.filename)}
+                                        </div>
+                                        <span style={{ fontSize: "0.7rem", fontWeight: 600, color: st.color, background: st.color + "1a", padding: "0.15rem 0.5rem", borderRadius: "999px" }}>
+                                            {st.label}
+                                        </span>
+                                    </div>
+                                    <div className="doc-name" title={d.filename}>{d.filename}</div>
+                                    <div style={{ fontSize: "0.7rem", color: "var(--text-3)", marginBottom: "0.5rem" }}>
+                                        {d.chunk_count > 0 ? `${d.chunk_count} chunks indexed` : "not indexed yet"}
+                                    </div>
+
+                                    {d.status === "FAILED" && d.error && (
+                                        <div className="alert alert-error" style={{ fontSize: "0.7rem", padding: "0.4rem 0.6rem" }}>
+                                            {d.error.slice(0, 120)}
+                                        </div>
+                                    )}
+
+                                    <div className="doc-actions">
+                                        <button className="btn btn-secondary btn-sm" disabled={!ready}
+                                            onClick={() => navigate(`/summary/${d.document_id}`)}>📝 Summary</button>
+                                        <button className="btn btn-secondary btn-sm" disabled={!ready}
+                                            onClick={() => navigate(`/analysis/${d.document_id}`)}>🔍 Analyse</button>
+                                        <button className="btn btn-secondary btn-sm" disabled={!ready}
+                                            onClick={() => navigate(`/chat/${d.document_id}`)}>💬 Chat</button>
+                                        <button className="btn btn-secondary btn-sm"
+                                            onClick={() => remove(d.document_id)}>🗑</button>
                                     </div>
                                 </div>
-                                <div className="doc-name" title={f}>{f}</div>
-                                <div className="doc-actions">
-                                    <button
-                                        className="btn btn-secondary btn-sm"
-                                        onClick={() => navigate(`/summary/${encodeURIComponent(f)}`)}
-                                    >
-                                        📝 Summary
-                                    </button>
-                                    <button
-                                        className="btn btn-secondary btn-sm"
-                                        onClick={() => navigate(`/analysis/${encodeURIComponent(f)}`)}
-                                    >
-                                        🔍 Analyse
-                                    </button>
-                                    <button
-                                        className="btn btn-secondary btn-sm"
-                                        onClick={() => navigate(`/chat/${encodeURIComponent(f)}`)}
-                                    >
-                                        💬 Chat
-                                    </button>
-                                </div>
-                            </div>
-                        ))}
+                            );
+                        })}
                     </div>
                 )}
             </div>

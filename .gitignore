@@ -79,3 +79,17 @@ frontend/.env.*
 
 supervisor_dynamic.py
 supervisor_planned.py
+
+# Test / tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Claude Code local machine settings (docs under .claude/docs/ ARE tracked)
+.claude/settings.local.json
+
+# Eval reports are KEPT on purpose: EVALS.md asks for metric history over time,
+# so regressions and provider drift stay visible in git. Only the caches go.
+evals/**/__pycache__/

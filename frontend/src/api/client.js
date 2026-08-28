@@ -13,37 +13,62 @@ async function request(method, path, body, isForm = false) {
     const res = await fetch(`${BASE_URL}${path}`, opts);
     if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: res.statusText }));
-        throw new Error(err.detail || "Request failed");
+        // Rejections from the input guardrails arrive as {reason, message}.
+        const detail = err.detail;
+        if (detail && typeof detail === "object" && detail.message) {
+            throw new Error(detail.message);
+        }
+        throw new Error(typeof detail === "string" ? detail : "Request failed");
     }
     return res.json();
 }
 
 export const api = {
-    /** GET /file_list */
-    getFileList: () => request("GET", "/file_list"),
+    /** GET / */
+    health: () => request("GET", "/"),
 
-    /** POST /upload_file */
-    uploadFile: (file) => {
+    /** GET /health — includes ingestion queue depth */
+    status: () => request("GET", "/health"),
+
+    /** GET /documents */
+    listDocuments: () => request("GET", "/documents"),
+
+    /** POST /documents — returns { document_id, status, job_id, reused } */
+    uploadDocument: (file) => {
         const fd = new FormData();
         fd.append("file", file);
-        return request("POST", "/upload_file", fd, true);
+        return request("POST", "/documents", fd, true);
     },
 
-    /** GET /summary/{file_name} */
-    getSummary: (fileName) =>
-        request("GET", `/summary/${encodeURIComponent(fileName)}`),
+    /** GET /documents/{id} — status machine: UPLOADED | PROCESSING | INDEXED | FAILED */
+    getDocument: (documentId) => request("GET", `/documents/${documentId}`),
 
-    /** GET /plan/{file_name}/{query} */
-    getPlan: (fileName, query) =>
-        request(
-            "GET",
-            `/plan/${encodeURIComponent(fileName)}/${encodeURIComponent(query)}`
-        ),
+    /** GET /documents/{id}/summary */
+    getSummary: (documentId) => request("GET", `/documents/${documentId}/summary`),
 
-    /** POST /negotiate */
-    negotiate: (clauses, risks) =>
-        request("POST", "/negotiate", { clauses, risks }),
+    /** GET /documents/{id}/clauses — read-only; extracted at ingestion */
+    getClauses: (documentId) => request("GET", `/documents/${documentId}/clauses`),
 
-    /** GET / (health check) */
-    health: () => request("GET", "/"),
+    /** DELETE /documents/{id} — removes artifacts and vectors too */
+    deleteDocument: (documentId) => request("DELETE", `/documents/${documentId}`),
+
+    /**
+     * POST /query — the whole query lane.
+     * Free-form text goes in the body, never the URL, so slashes and spaces
+     * in a question cannot break routing.
+     * Returns { blocked, intent, qna?, risk?, negotiation?, report?, research? }
+     */
+    query: (query, documentId) =>
+        request("POST", "/query", { query, document_id: documentId || null }),
 };
+
+/** Unwrap the standard agent envelope: { status, data, error }. */
+export function unwrap(envelope) {
+    if (!envelope) return null;
+    return envelope.status === "ok" ? envelope.data : null;
+}
+
+export function envelopeError(envelope) {
+    if (!envelope) return null;
+    return envelope.status === "failed" ? envelope.error : null;
+}

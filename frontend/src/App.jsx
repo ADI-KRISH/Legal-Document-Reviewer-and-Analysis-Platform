@@ -18,10 +18,10 @@ export default function App() {
             <Route path="/" element={<Dashboard />} />
             <Route path="/upload" element={<Upload />} />
             <Route path="/documents" element={<Documents />} />
-            <Route path="/summary/:fileName" element={<Summary />} />
-            <Route path="/analysis/:fileName" element={<Analysis />} />
+            <Route path="/summary/:documentId" element={<Summary />} />
+            <Route path="/analysis/:documentId" element={<Analysis />} />
             <Route path="/negotiate" element={<Negotiate />} />
-            <Route path="/chat/:fileName" element={<Chat />} />
+            <Route path="/chat/:documentId" element={<Chat />} />
           </Routes>
         </div>
       </div>

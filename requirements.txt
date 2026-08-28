@@ -1,52 +1,45 @@
-# Core Agentic AI Libraries
-langchain>=1.2.7
-langchain-community      # Required: Contains tools/agents split from core
-langchain-core>=1.1.0                # Required: Base interfaces
-autogenstudio>=0.4.0                 # Major update: New event-driven architecture
-openai>=2.15.0                       # Latest Python SDK v2
-langchain-openai>=0.1.0
-langchainhub>=0.1.20
+# Legal Document Reviewer — direct dependencies, pinned to the working venv.
+#
+# These are the packages the code actually imports. Streamlit, faiss, autogen,
+# spacy, sympy, torch and friends may still be present in an older venv from
+# earlier experiments; nothing in this codebase imports them, so they are not
+# listed here. Create a clean venv from this file:
+#
+#     python -m venv .venv && .venv/Scripts/pip install -r requirements.txt
 
+# ── API ───────────────────────────────────────────────────────────────────────
+fastapi==0.129.0
+uvicorn==0.41.0
+python-multipart==0.0.22          # required by FastAPI for file uploads
+pydantic==2.12.5
+python-dotenv==1.2.2
 
-# PDF / DOCX Parsing & OCR
-pdfplumber>=0.11.0
-PyMuPDF>=1.24.0
-python-docx>=1.1.2
-pytesseract>=0.3.13
-opencv-python>=4.10.0
-Pillow>=10.3.0
+# ── LLM provider (OpenAI) ─────────────────────────────────────────────────────
+openai==2.21.0
+langchain-core==1.2.18
+langchain-openai==1.1.9
+langchain-text-splitters==1.1.1
 
-# NLP & Data Processing
-spacy>=3.8.0
-nltk>=3.9.1
-regex>=2024.0.0
-numpy<2.0 # Constraint to avoid compatibility issues
+# ── Vector store ──────────────────────────────────────────────────────────────
+chromadb==1.5.0
 
-# Vector DB & Embeddings
-chromadb>=1.4.1                      # Major update: Performance fixes
-langchain-chroma>=0.1.0              # Required for Chroma integration
-faiss-cpu>=1.8.0
-sentence-transformers>=3.0.0         # Updated for newer HuggingFace models
+# ── Relational store ──────────────────────────────────────────────────────────
+SQLAlchemy==2.0.48
+psycopg2-binary==2.9.11
 
-# Backend & APIs
-fastapi>=0.112.0
-uvicorn>=0.30.0
-python-dotenv>=1.0.1
-boto3>=1.34.0
-psycopg2-binary # Required for PostgreSQL
-pydantic>=2.12.0                     # Standardized on Pydantic V2
-httpx>=0.27.2
-tqdm>=4.67.0
+# ── Queue + cache ─────────────────────────────────────────────────────────────
+redis==7.2.0
+rq==2.11.0
 
+# ── Object storage ────────────────────────────────────────────────────────────
+boto3==1.42.50
 
-# Frontend
-streamlit>=1.53.0                    # Jan 2026 Release
+# ── Document parsing ──────────────────────────────────────────────────────────
+PyMuPDF==1.27.1
+pymupdf4llm==0.3.4
 
-# Visualization & Graphs
-networkx>=3.4
-plotly>=5.24.0
+# ── External research ─────────────────────────────────────────────────────────
+duckduckgo-search==8.1.1
 
-# Optional Utilities
-reportlab>=4.2.0
-pytest>=8.3.0
-black>=24.10.0
+# ── Dev / evals ───────────────────────────────────────────────────────────────
+pytest==9.0.2

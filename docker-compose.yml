@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   # --- Database: PostgreSQL ---
   db:
@@ -30,7 +28,7 @@ services:
     volumes:
       - minio_data:/data
 
-  # --- Redis (Task Queue) ---
+  # --- Redis (ingestion queue + retrieval cache, separate logical DBs) ---
   redis:
     image: redis:alpine
     container_name: legal_queue

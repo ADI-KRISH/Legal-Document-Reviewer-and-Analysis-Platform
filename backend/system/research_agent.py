@@ -1,20 +1,40 @@
+"""
+Research_Agent — external legal background. The hallucinated-authority risk lives here.
+
+Two rules make that risk structural rather than prompt-deep:
+
+1. No authority from model memory. A statute or case is marked Verified only if
+   its citation actually appears in retrieved source text. Code decides that,
+   not the model — anything else is labelled model-surfaced and unverified.
+2. Strict channel separation. Research output is a different channel from
+   "what your contract says" and is never merged into a document-grounded
+   answer, so outside knowledge cannot be attributed to the user's contract.
+"""
+
+import logging
+import re
 from typing import List, Literal, Optional
+
+from langchain_core.output_parsers import PydanticOutputParser
+from langchain_core.prompts import PromptTemplate
 from pydantic import BaseModel, Field
 
-from langchain_openai import ChatOpenAI
-from langchain_core.prompts import PromptTemplate
-from langchain_core.output_parsers import PydanticOutputParser
-from langchain_core.runnables import RunnableLambda
+from system.config import get_cheap_llm
+from system.envelope import agent_step
 
-from duckduckgo_search import DDGS
-
-
+log = logging.getLogger("agents.research")
 
 Confidence = Literal["Low", "Medium", "High"]
 
+#: "17 U.S.C. 106", "UCC 2-207", "Smith v. Jones", "42 USC 1983"
+_AUTHORITY = re.compile(
+    r"(\b\d+\s+[A-Z][A-Za-z.]{1,12}(?:\.[A-Za-z.]+)?\s+\S*\d+\S*"
+    r"|\b[A-Z][A-Za-z&.,'-]+\s+v\.?\s+[A-Z][A-Za-z&.,'-]+)"
+)
+
 
 class EvidenceItem(BaseModel):
-    source_title: str = Field(..., description="Title of the source/article")
+    source_title: str = Field(..., description="Title of the source")
     source_url: str = Field(..., description="URL of the source")
     snippet: str = Field(..., description="Relevant snippet from the source")
 
@@ -22,65 +42,36 @@ class EvidenceItem(BaseModel):
 class FindingItem(BaseModel):
     topic: str = Field(..., description="What was researched")
     summary: str = Field(..., description="Evidence-backed summary in 2-4 lines")
-    confidence: Confidence = Field(..., description="Confidence based on evidence relevance")
+    confidence: Confidence = Field(...)
     evidence: List[EvidenceItem] = Field(default_factory=list)
 
 
-class SimilarClauseTemplate(BaseModel):
-    clause_type: str = Field(..., description="e.g., Termination, Arbitration, Liability")
-    clause_template: str = Field(..., description="Suggested clause template text")
-    notes: str = Field(..., description="Why this wording is commonly used")
-
-
 class CitationCheck(BaseModel):
-    citation: str = Field(..., description="Citation to verify")
-    status: Literal["Verified", "Unverified"] = Field(..., description="Verification status")
-    proof_url: Optional[str] = Field(None, description="Source URL confirming citation")
-    note: Optional[str] = Field(None, description="Additional note")
+    citation: str = Field(..., description="Statute or case cited")
+    status: Literal["Verified", "Unverified"] = Field(
+        "Unverified", description="Set by code, never by the model"
+    )
+    proof_url: Optional[str] = Field(None, description="Retrieved source confirming it")
+    note: Optional[str] = None
 
 
 class ResearchOutput(BaseModel):
-    research_topic: str = Field(..., description="User requested research topic")
-    jurisdiction: Optional[str] = Field(None, description="Jurisdiction if detected/provided")
+    research_topic: str = Field(...)
+    jurisdiction: Optional[str] = None
     findings: List[FindingItem] = Field(default_factory=list)
-    similar_clauses: List[SimilarClauseTemplate] = Field(default_factory=list)
     citation_checks: List[CitationCheck] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
 
 
+PROMPT = PromptTemplate(
+    input_variables=["user_query", "search_results", "jurisdiction"],
+    template="""You perform evidence-first legal research.
 
-def web_search(query: str, max_results: int = 5) -> List[dict]:
-    results = []
-    with DDGS() as ddgs:
-        for r in ddgs.text(query, max_results=max_results):
-            results.append({
-                "title": r.get("title", ""),
-                "href": r.get("href", ""),
-                "body": r.get("body", "")
-            })
-    return results
-
-
-class Research_Agent:
-    def __init__(self):
-        self.llm = ChatOpenAI(model="gpt-3.5-turbo", temperature=0)
-
-        self.parser = PydanticOutputParser(pydantic_object=ResearchOutput)
-
-        self.prompt = PromptTemplate(
-            input_variables=["user_query", "clauses_json", "search_results", "jurisdiction"],
-            partial_variables={"format_instructions": self.parser.get_format_instructions()},
-            template="""
-You are a Legal Research Agent.
-
-You must perform evidence-first legal research.
-
-TASK:
-1) Use the search results to answer the user query.
-2) Use the clauses_json only to understand contract clause type and context.
-3) Provide findings with sources + confidence.
-4) If evidence is weak, set confidence = Low and mention limitations.
-5) Do not hallucinate court cases, sections, or citations.
+STRICT RULES:
+- Base every finding on the SEARCH RESULTS below. Do not use recalled knowledge.
+- Never invent a case, statute, section number or citation.
+- If the evidence is weak, set confidence to Low and say what is missing.
+- This is general legal background, NOT advice about any specific contract.
 
 USER QUERY:
 {user_query}
@@ -88,59 +79,121 @@ USER QUERY:
 JURISDICTION (if known):
 {jurisdiction}
 
-EXTRACTED CLAUSES JSON (for context only):
-{clauses_json}
-
-WEB SEARCH RESULTS (as raw text):
+SEARCH RESULTS:
 {search_results}
 
-OUTPUT REQUIREMENTS:
-- Return ONLY valid JSON according to schema.
-- Evidence list must include source_title, source_url, snippet.
-- If citation is not clearly verified from search results, mark Unverified.
-
 {format_instructions}
-"""
+""",
+    partial_variables={
+        "format_instructions": PydanticOutputParser(
+            pydantic_object=ResearchOutput
+        ).get_format_instructions()
+    },
+)
+
+UNVERIFIED_NOTE = "model-surfaced and unverified - not confirmed by any retrieved source"
+
+DISCLAIMER = (
+    "This research is general information, not legal advice, and must be verified "
+    "by a qualified legal professional. It describes law in general and says nothing "
+    "about what your contract means."
+)
+
+
+def web_search(query: str, max_results: int = 5) -> list:
+    from duckduckgo_search import DDGS
+
+    out = []
+    with DDGS() as ddgs:
+        for r in ddgs.text(query, max_results=max_results):
+            out.append(
+                {"title": r.get("title", ""), "href": r.get("href", ""), "body": r.get("body", "")}
+            )
+    return out
+
+
+def verify_authorities(text_blob: str, evidence: list) -> list:
+    """
+    Extract statute/case citations from generated text and confirm each one
+    against retrieved source text. Unconfirmed citations are labelled, never
+    rendered as established law.
+    """
+    corpus = " ".join((e.get("title", "") + " " + e.get("body", "")) for e in evidence)
+    corpus_norm = re.sub(r"\s+", " ", corpus).lower()
+
+    checks = []
+    for citation in dict.fromkeys(m.group(0).strip() for m in _AUTHORITY.finditer(text_blob or "")):
+        probe = re.sub(r"\s+", " ", citation).lower()
+        hit = next(
+            (e for e in evidence if probe in re.sub(r"\s+", " ", e.get("title", "") + " " + e.get("body", "")).lower()),
+            None,
+        )
+        checks.append(
+            CitationCheck(
+                citation=citation,
+                status="Verified" if probe in corpus_norm else "Unverified",
+                proof_url=(hit or {}).get("href"),
+                note=None if probe in corpus_norm else UNVERIFIED_NOTE,
+            )
+        )
+    return checks
+
+
+class Research_Agent:
+    #: Marks this payload as the external channel, never document-grounded.
+    CHANNEL = "external_research"
+
+    def __init__(self):
+        self.llm = get_cheap_llm()
+        self.parser = PydanticOutputParser(pydantic_object=ResearchOutput)
+        self.chain = PROMPT | self.llm | self.parser
+
+    @agent_step("research")
+    def run(self, user_query: str, jurisdiction: str = None) -> dict:
+        queries = [user_query, str(user_query) + " enforceability", str(user_query) + " case law"]
+        if jurisdiction:
+            queries.append(str(user_query) + " " + str(jurisdiction))
+
+        evidence = []
+        for q in queries:
+            try:
+                evidence.extend(web_search(q, max_results=4))
+            except Exception as e:
+                log.warning("web_search_failed", extra={"query": q, "error": str(e)})
+
+        blob = "".join(
+            "\nTITLE: " + e["title"] + "\nURL: " + e["href"] + "\nSNIPPET: " + e["body"] + "\n"
+            for e in evidence[:12]
+        )
+        if not blob.strip():
+            return {
+                "channel": self.CHANNEL,
+                "research_topic": user_query,
+                "findings": [],
+                "citation_checks": [],
+                "warnings": ["No external sources could be retrieved, so no research is reported."],
+                "disclaimer": DISCLAIMER,
+            }
+
+        result = self.chain.invoke(
+            {"user_query": user_query, "search_results": blob, "jurisdiction": jurisdiction}
         )
 
-        normalize = RunnableLambda(lambda x: {
-            "user_query": x["user_query"],
-            "clauses_json": x["clauses_json"] if isinstance(x["clauses_json"], str) else str(x["clauses_json"]),
-            "search_results": x["search_results"],
-            "jurisdiction": x.get("jurisdiction", None)
-        })
+        # Authority status is decided by code against retrieved text, not by the model.
+        generated = " ".join(
+            [f.summary for f in result.findings] + [c.citation for c in result.citation_checks]
+        )
+        result.citation_checks = verify_authorities(generated, evidence[:12])
 
-        self.chain = normalize | self.prompt | self.llm | self.parser
-
-    def run(self, user_query: str, clauses_json: dict | str, jurisdiction: str = None) -> ResearchOutput:
-        search_queries = [
-            user_query,
-            f"{user_query} enforceability {jurisdiction}" if jurisdiction else f"{user_query} enforceability",
-            f"{user_query} case law {jurisdiction}" if jurisdiction else f"{user_query} case law",
-            f"{user_query} contract clause example"
-        ]
-
-    
-        collected = []
-        for q in search_queries:
-            results = web_search(q, max_results=4)
-            collected.extend(results)
-
-        search_blob = ""
-        for r in collected[:12]:
-            search_blob += f"\nTITLE: {r['title']}\nURL: {r['href']}\nSNIPPET: {r['body']}\n"
-
-        output = self.chain.invoke({
-            "user_query": user_query,
-            "clauses_json": clauses_json,
-            "search_results": search_blob,
-            "jurisdiction": jurisdiction
-        })
-
-        # ✅ Add warning always (legal research safety)
-        if "This research is informational" not in " ".join(output.warnings):
-            output.warnings.append(
-                "This research is informational only and should be verified by a qualified legal professional."
+        unverified = [c.citation for c in result.citation_checks if c.status == "Unverified"]
+        if unverified:
+            log.info("unverified_authorities", extra={"citations": unverified})
+            result.warnings.append(
+                "These citations could not be confirmed against a retrieved source and are "
+                "shown as model-surfaced only: " + ", ".join(unverified)
             )
 
-        return output
+        payload = result.model_dump()
+        payload["channel"] = self.CHANNEL
+        payload["disclaimer"] = DISCLAIMER
+        return payload

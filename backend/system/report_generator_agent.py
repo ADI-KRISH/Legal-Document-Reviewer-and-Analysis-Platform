@@ -1,51 +1,89 @@
-from langchain_openai import ChatOpenAI
-from langchain_core.prompts import PromptTemplate
+"""
+Report_Generator_Agent — the client-ready review report.
+
+Runs on the STRONG model tier: report synthesis is a high-judgment step.
+
+It synthesises the artifacts produced upstream (clauses, risk, negotiation,
+research) rather than re-reading raw document text, so the report cannot
+contradict the analysis it is summarising. A failed upstream agent degrades the
+report ("risk analysis unavailable") instead of failing the run.
+"""
+
+import json
+import logging
+
 from langchain_core.output_parsers import StrOutputParser
-from dotenv import load_dotenv, find_dotenv
-import os
-import sys
+from langchain_core.prompts import PromptTemplate
 
-load_dotenv(find_dotenv())
+from system.config import get_strong_llm
+from system.envelope import agent_step
 
-# Portable path to backend/Database
-_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.append(os.path.join(_PROJECT_ROOT, "backend", "Database"))
-from Database.vector_db import get_doc_text
+log = logging.getLogger("agents.report")
+
+PROMPT = PromptTemplate(
+    input_variables=["clauses", "risk", "negotiation", "research", "unavailable"],
+    template="""You write a professional contract review report.
+
+Synthesise ONLY the analysis below. Do not introduce new facts, clauses or law.
+
+STRICT RULES:
+- Never invent a clause, party, date or citation.
+- Findings marked unverified must be described as unverified.
+- Sections listed as UNAVAILABLE must be reported as unavailable, not guessed at.
+- Keep external legal research clearly separate from what the contract says.
+- Write informationally. Suggest that counsel review; never instruct the reader
+  on what they must do or assert what a court will decide.
+
+Structure with numbered headings:
+  1. Executive summary
+  2. Key clauses
+  3. Risk findings
+  4. Negotiation points
+  5. External legal context (clearly marked as general background)
+  6. Suggested next steps to discuss with counsel
+
+UNAVAILABLE ANALYSIS: {unavailable}
+
+EXTRACTED CLAUSES:
+{clauses}
+
+RISK ANALYSIS:
+{risk}
+
+NEGOTIATION ANALYSIS:
+{negotiation}
+
+EXTERNAL RESEARCH (general background, NOT about this contract):
+{research}
+
+REPORT:
+""",
+)
 
 
 class Report_Generator_Agent:
     def __init__(self):
-        self.llm = ChatOpenAI(temperature=0, model="gpt-4o-mini")
-        self.prompt = PromptTemplate(
-            input_variables=["text", "source"],
-            template="""
-You are a Report Generator Agent for a legal contract analysis system.
+        self.llm = get_strong_llm()
+        self.chain = PROMPT | self.llm | StrOutputParser()
 
-TASK:
-Generate a comprehensive, well-structured plain-text report based on the given legal document.
-Include: parties, key dates, obligations, termination terms, IP rights, remedies, governing law.
+    @agent_step("report")
+    def generate_report(self, clauses=None, risk=None, negotiation=None, research=None) -> dict:
+        parts = {"clauses": clauses, "risk": risk, "negotiation": negotiation, "research": research}
+        unavailable = [k for k, v in parts.items() if not v]
 
-RULES:
-- Extract ONLY information explicitly present in the text.
-- Do NOT invent clauses, parties, dates, or legal terms.
-- Preserve exact contract wording for key clauses.
-- Structure the report with clear numbered headings (no JSON, plain text only).
+        def render(v):
+            if not v:
+                return "UNAVAILABLE"
+            return json.dumps(v, indent=2, default=str)[:12000]
 
-Document: {source}
-
-LEGAL TEXT:
-{text}
-
-REPORT:
-"""
+        report = self.chain.invoke(
+            {
+                "clauses": render(clauses),
+                "risk": render(risk),
+                "negotiation": render(negotiation),
+                "research": render(research),
+                "unavailable": ", ".join(unavailable) if unavailable else "none",
+            }
         )
-        self.chain = self.prompt | self.llm | StrOutputParser()
-
-    def generate_report(self, source: str) -> dict:
-        print(f"[ReportAgent] Generating report for: {source}")
-        doc_text = get_doc_text(source)
-        if not doc_text:
-            return {"report": "No document text found. Was the file uploaded and processed?", "source": source}
-        print("[ReportAgent] Got doc text, invoking LLM...")
-        report = self.chain.invoke({"text": doc_text, "source": source})
-        return {"report": report, "source": source}
+        log.info("report_generated", extra={"unavailable": unavailable})
+        return {"report": report, "unavailable_sections": unavailable}

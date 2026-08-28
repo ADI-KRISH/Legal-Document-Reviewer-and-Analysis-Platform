@@ -6,9 +6,9 @@ import { LoadingSpinner } from "../components/LoadingSpinner";
 import "./Summary.css";
 
 export default function Summary() {
-    const { fileName } = useParams();
+    const { documentId } = useParams();
     const navigate = useNavigate();
-    const name = decodeURIComponent(fileName);
+    const [name, setName] = useState(documentId);
 
     const [summary, setSummary] = useState(null);
     const [loading, setLoading] = useState(false);
@@ -17,12 +17,13 @@ export default function Summary() {
     const load = () => {
         setLoading(true);
         setError(null);
-        api.getSummary(name)
-            .then((r) => { setSummary(r.summary); setLoading(false); })
+        api.getDocument(documentId).then((d) => setName(d.filename)).catch(() => {});
+        api.getSummary(documentId)
+            .then((r) => { setSummary(r.summary ?? r.message); setLoading(false); })
             .catch((e) => { setError(e.message); setLoading(false); });
     };
 
-    useEffect(load, [name]);
+    useEffect(load, [documentId]);
 
     // Extract text from LangChain AIMessage object if needed
     const summaryText =
@@ -40,10 +41,10 @@ export default function Summary() {
                     <button className="btn btn-secondary btn-sm" onClick={() => navigate("/documents")}>
                         ← Back to Documents
                     </button>
-                    <button className="btn btn-secondary btn-sm" onClick={() => navigate(`/analysis/${encodeURIComponent(name)}`)}>
+                    <button className="btn btn-secondary btn-sm" onClick={() => navigate(`/analysis/${documentId}`)}>
                         🔍 Full Analysis →
                     </button>
-                    <button className="btn btn-secondary btn-sm" onClick={() => navigate(`/chat/${encodeURIComponent(name)}`)}>
+                    <button className="btn btn-secondary btn-sm" onClick={() => navigate(`/chat/${documentId}`)}>
                         💬 Chat →
                     </button>
                 </div>
@@ -87,13 +88,13 @@ export default function Summary() {
                 <div className="summary-next card">
                     <h3 className="section-title">Continue Analysis</h3>
                     <div className="flex gap-2" style={{ flexWrap: "wrap" }}>
-                        <button className="btn btn-primary" onClick={() => navigate(`/analysis/${encodeURIComponent(name)}`)}>
+                        <button className="btn btn-primary" onClick={() => navigate(`/analysis/${documentId}`)}>
                             🔍 Run Full Analysis
                         </button>
                         <button className="btn btn-secondary" onClick={() => navigate("/negotiate")}>
                             ⚖️ Start Negotiation
                         </button>
-                        <button className="btn btn-secondary" onClick={() => navigate(`/chat/${encodeURIComponent(name)}`)}>
+                        <button className="btn btn-secondary" onClick={() => navigate(`/chat/${documentId}`)}>
                             💬 Ask Questions
                         </button>
                     </div>

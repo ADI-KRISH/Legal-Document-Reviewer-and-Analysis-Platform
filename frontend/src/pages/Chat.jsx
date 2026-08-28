@@ -1,9 +1,8 @@
 import { useState, useRef, useEffect } from "react";
 import { useParams, useNavigate } from "react-router-dom";
+import { api, unwrap, envelopeError } from "../api/client";
 import { Header } from "../components/Header";
 import "./Chat.css";
-
-const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
 function ChatBubble({ msg }) {
     const isUser = msg.role === "user";
@@ -11,10 +10,26 @@ function ChatBubble({ msg }) {
         <div className={`bubble-row ${isUser ? "bubble-row--user" : "bubble-row--ai"}`}>
             <div className={`bubble ${isUser ? "bubble--user" : "bubble--ai"}`}>
                 <div className="bubble-text">{msg.text}</div>
-                {msg.citations?.length > 0 && (
+
+                {/* Claims the model could not ground are shown as unverified, never as fact. */}
+                {msg.claims?.some((c) => !c.verified) && (
+                    <div className="alert alert-error" style={{ marginTop: "0.6rem", fontSize: "0.75rem", padding: "0.5rem 0.7rem" }}>
+                        ⚠️ Some statements could not be traced to the document and are marked unverified:
+                        <ul style={{ margin: "0.4rem 0 0 1rem" }}>
+                            {msg.claims.filter((c) => !c.verified).map((c, i) => (
+                                <li key={i}>{c.text}</li>
+                            ))}
+                        </ul>
+                    </div>
+                )}
+
+                {msg.sources?.length > 0 && (
                     <div className="bubble-citations">
-                        {msg.citations.map((c, i) => (
-                            <span key={i} className="citation-chip">📎 {c}</span>
+                        {msg.sources.map((s, i) => (
+                            <span key={i} className="citation-chip" title={s.text}>
+                                📎 {s.section_ref || s.chunk_id}
+                                {s.char_start != null ? ` (chars ${s.char_start}–${s.char_end})` : ""}
+                            </span>
                         ))}
                     </div>
                 )}
@@ -24,20 +39,24 @@ function ChatBubble({ msg }) {
 }
 
 export default function Chat() {
-    const { fileName } = useParams();
+    const { documentId } = useParams();
     const navigate = useNavigate();
-    const name = decodeURIComponent(fileName || "");
+    const [name, setName] = useState(documentId);
 
     const [messages, setMessages] = useState([
         {
             role: "ai",
-            text: `Hello! I'm your AI legal assistant. I've loaded **${name}** and I'm ready to answer your questions about it. Ask me anything!`,
-            citations: [],
+            text: "Ask a question about this contract. Answers are drawn only from the document, and every statement is checked against the passage it came from. If the document does not contain the answer, you will be told that instead of getting a guess.",
+            sources: [],
         },
     ]);
     const [input, setInput] = useState("");
     const [loading, setLoading] = useState(false);
     const bottomRef = useRef(null);
+
+    useEffect(() => {
+        api.getDocument(documentId).then((d) => setName(d.filename)).catch(() => {});
+    }, [documentId]);
 
     useEffect(() => {
         bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -47,29 +66,42 @@ export default function Chat() {
         const q = input.trim();
         if (!q || loading) return;
         setInput("");
-        setMessages((m) => [...m, { role: "user", text: q, citations: [] }]);
+        setMessages((m) => [...m, { role: "user", text: q, sources: [] }]);
         setLoading(true);
 
         try {
-            // QnA endpoint not yet on backend — use /plan as surrogate
-            const res = await fetch(
-                `${API_BASE}/plan/${encodeURIComponent(name)}/${encodeURIComponent(q)}`
-            );
-            const data = await res.json();
-            const steps = data?.plan || [];
-            const text =
-                steps.length > 0
-                    ? steps.map((s) => `[${s.agent}] ${s.action}`).join("\n")
-                    : data?.res?.answer || JSON.stringify(data, null, 2);
-            setMessages((m) => [
-                ...m,
-                { role: "ai", text, citations: data?.res?.citations || [] },
-            ]);
+            const data = await api.query(q, documentId);
+
+            // Out-of-scope or still-processing requests are refused with a reason.
+            if (data.blocked) {
+                setMessages((m) => [...m, { role: "ai", text: data.message, sources: [] }]);
+                return;
+            }
+
+            if (data.intent !== "qna") {
+                setMessages((m) => [...m, {
+                    role: "ai",
+                    text: `That reads as a "${data.intent}" request rather than a question about the text. Open the Analysis page to run it.`,
+                    sources: [],
+                }]);
+                return;
+            }
+
+            const payload = unwrap(data.qna);
+            const failure = envelopeError(data.qna);
+            if (failure) {
+                setMessages((m) => [...m, { role: "ai", text: `⚠️ ${failure}`, sources: [] }]);
+                return;
+            }
+
+            setMessages((m) => [...m, {
+                role: "ai",
+                text: payload.answer,
+                claims: payload.claims || [],
+                sources: payload.gated ? [] : payload.sources || [],
+            }]);
         } catch (e) {
-            setMessages((m) => [
-                ...m,
-                { role: "ai", text: `⚠️ Error: ${e.message}`, citations: [] },
-            ]);
+            setMessages((m) => [...m, { role: "ai", text: `⚠️ Error: ${e.message}`, sources: [] }]);
         } finally {
             setLoading(false);
         }
@@ -79,7 +111,7 @@ export default function Chat() {
         "Who are the parties in this agreement?",
         "What is the governing law?",
         "What are the termination conditions?",
-        "List all indemnity obligations.",
+        "How long do confidentiality obligations last?",
     ];
 
     return (
@@ -97,7 +129,7 @@ export default function Chat() {
                     <hr className="divider" />
                     <div className="chat-starters-title">Suggested Questions</div>
                     {STARTERS.map((s) => (
-                        <button key={s} className="chat-starter" onClick={() => { setInput(s); }}>
+                        <button key={s} className="chat-starter" onClick={() => setInput(s)}>
                             {s}
                         </button>
                     ))}
@@ -105,7 +137,7 @@ export default function Chat() {
                     <button className="btn btn-secondary btn-sm" onClick={() => navigate("/documents")}>
                         ← Documents
                     </button>
-                    <button className="btn btn-secondary btn-sm mt-1" onClick={() => navigate(`/summary/${encodeURIComponent(name)}`)}>
+                    <button className="btn btn-secondary btn-sm mt-1" onClick={() => navigate(`/summary/${documentId}`)}>
                         📝 Summary
                     </button>
                 </div>

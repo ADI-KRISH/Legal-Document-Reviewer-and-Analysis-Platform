@@ -1,54 +1,114 @@
+"""
+Risk_Agent — risk and compliance analysis over the extracted clauses.
 
+Runs on the STRONG model tier: this is the step where reasoning quality most
+affects the outcome. It reads the structured clause JSON, never raw document
+text, so it cannot re-derive clauses differently from everyone else.
+
+Every clause it references is checked against clauses_json before the finding
+reaches the user, so the model cannot invent a "Section 14.2".
+"""
+
+import logging
+from typing import List, Literal
+
+from langchain_core.output_parsers import PydanticOutputParser
 from langchain_core.prompts import PromptTemplate
-from typing import Annotated
-from pydantic import BaseModel,Field
-# from langchain.agents import create_agent
-from langchain_core.output_parsers import JsonOutputParser, PydanticOutputParser
-from langchain_core.runnables import RunnableLambda
-import os
-from dotenv import load_dotenv, find_dotenv
-from langchain_openai  import ChatOpenAI
-load_dotenv(find_dotenv())
-class RiskAnalysis(BaseModel) :
-    risk_score : float = Field(description="The risk score of the input clauses",gt=0,lt=1.0)
-    missing_clause_detection : str = Field(description="The missing clauses from the inputed clasuses")
-    conflicts : str = Field(description="The conflicts in the clauses")
-    compliance_flag : bool = Field(description="The compliance flag for the clauses") 
+from pydantic import BaseModel, Field
 
-class Risk_Agent:
-    def  __init__(self):
-        self.model = ChatOpenAI(
-            model="gpt-3.5-turbo",
-            temperature=0.0
-        )
-        self.parser = PydanticOutputParser(pydantic_object=RiskAnalysis)
-        # self.parser = JsonOutputParser()
-        # self.agent = create_agent(model=self.model,format=response)
-        self.prompt = PromptTemplate(input_variables=['clauses_json'],
-                    partial_variables = {"format_instructions":self.parser.get_format_instructions()},
-                    template="""
-You are a Risk and Compliance Analysis Agent.
+from system.config import get_strong_llm
+from system.envelope import agent_step
+from system.guardrails.citations import check_clause_existence
 
-TASK:
-Analyze the contract risks using ONLY the provided extracted clause JSON.
+log = logging.getLogger("agents.risk")
 
-IMPORTANT RULES:
-- Use ONLY the information in the clauses_json.
-- Do NOT invent clauses.
-- Do NOT hallucinate legal citations.
-- If something is missing/unknown, keep lists empty or fields as empty strings.
-- Output must follow the schema exactly.
+Severity = Literal["High", "Medium", "Low"]
+
+#: Which way a clause leans. Deliberately party-neutral so the same three values
+#: work on an NDA, an MSA or an employment contract — the system is not told
+#: which side the reader is on, so a "buyer-favourable" style label would not be
+#: answerable. Direction and ranking are more stable than a numeric score, which
+#: is why the eval scores this and not `risk_score`.
+Direction = Literal["one_sided", "balanced", "unclear"]
+
+
+class ClauseRisk(BaseModel):
+    clause_id: str = Field(..., description="clause_id from clauses_json, e.g. CLS-001")
+    clause_reference: str = Field(..., description="Clause heading as written in clauses_json")
+    severity: Severity = Field(..., description="Severity of this finding")
+    direction: Direction = Field(
+        "unclear",
+        description="one_sided if the clause allocates risk to one party, "
+        "balanced if it applies evenly, unclear if the text does not say",
+    )
+    favours: str = Field(
+        "",
+        description="When direction is one_sided, the party name from clauses_json "
+        "that the clause favours. Empty otherwise.",
+    )
+    finding: str = Field(..., description="What about this clause carries risk")
+    rationale: str = Field(..., description="Why, referring only to the clause text")
+    verified: bool = Field(True, description="Set by code: does this clause exist in clauses_json")
+
+
+class RiskAnalysis(BaseModel):
+    # A genuinely zero- or max-risk document is valid and must not raise.
+    risk_score: float = Field(..., description="Overall risk, 0 = none, 1 = severe", ge=0, le=1.0)
+    clause_risks: List[ClauseRisk] = Field(default_factory=list)
+    missing_clauses: List[str] = Field(default_factory=list)
+    conflicts: List[str] = Field(default_factory=list)
+    compliance_flags: List[str] = Field(default_factory=list)
+
+
+PROMPT = PromptTemplate(
+    input_variables=["clauses_json"],
+    template="""You are a risk and compliance analyst reviewing a contract.
+
+Analyse risk using ONLY the extracted clause JSON below.
+
+STRICT RULES:
+- Use ONLY information in clauses_json. Invent no clauses and no legal citations.
+- Every finding MUST reference a real clause_id from clauses_json.
+- If something is unknown, leave the list empty.
+- Write informationally, not directively: say a clause appears one-sided and
+  counsel should review it, rather than asserting what is enforceable.
+- Set "direction" from the clause text alone: "one_sided" when the obligation,
+  remedy or risk falls on one party, "balanced" when it applies to both equally,
+  "unclear" when the text does not settle it. When it is one_sided, put the
+  party it favours in "favours", named exactly as clauses_json names them.
 
 EXTRACTED CLAUSES JSON:
 {clauses_json}
 
 {format_instructions}
-""")
-        self.runnable_instance = RunnableLambda(
-            lambda x: x if isinstance(x,dict) else {"clauses_json":x}
-        )
-        self.chain =self.runnable_instance | self.prompt | self.model | self.parser
-    def analyze_risk(self,clauses_json:dict | str) -> RiskAnalysis:
-        return self.chain.invoke(clauses_json)
-        
-        
+""",
+    partial_variables={
+        "format_instructions": PydanticOutputParser(
+            pydantic_object=RiskAnalysis
+        ).get_format_instructions()
+    },
+)
+
+
+class Risk_Agent:
+    def __init__(self):
+        self.model = get_strong_llm()
+        self.parser = PydanticOutputParser(pydantic_object=RiskAnalysis)
+        self.chain = PROMPT | self.model | self.parser
+
+    @agent_step("risk")
+    def analyze_risk(self, clauses_json) -> dict:
+        result = self.chain.invoke({"clauses_json": clauses_json})
+
+        refs = [r.clause_id for r in result.clause_risks]
+        verified, unverified = check_clause_existence(refs, clauses_json)
+        unverified_set = set(unverified)
+        for r in result.clause_risks:
+            r.verified = r.clause_id not in unverified_set
+
+        if unverified:
+            log.info("risk_clause_refs_unresolved", extra={"references": unverified})
+
+        payload = result.model_dump()
+        payload["unverified_clause_references"] = unverified
+        return payload

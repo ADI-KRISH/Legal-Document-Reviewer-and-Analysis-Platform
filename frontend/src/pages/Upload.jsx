@@ -5,7 +5,8 @@ import { Header } from "../components/Header";
 import { LoadingSpinner } from "../components/LoadingSpinner";
 import "./Upload.css";
 
-const ACCEPTED = [".pdf", ".txt", ".doc", ".docx"];
+// The backend input guardrail accepts PDF and DOCX only.
+const ACCEPTED = [".pdf", ".docx"];
 
 export default function Upload() {
     const navigate = useNavigate();
@@ -13,6 +14,7 @@ export default function Upload() {
     const [file, setFile] = useState(null);
     const [status, setStatus] = useState(null); // null | 'uploading' | 'success' | 'error'
     const [message, setMessage] = useState("");
+    const [documentId, setDocumentId] = useState(null);
 
     const onDrop = useCallback((e) => {
         e.preventDefault();
@@ -26,16 +28,21 @@ export default function Upload() {
         setStatus("uploading");
         setMessage("");
         try {
-            const res = await api.uploadFile(file);
+            const res = await api.uploadDocument(file);
             setStatus("success");
-            setMessage(res.message || "File uploaded successfully.");
+            setDocumentId(res.document_id);
+            setMessage(
+                res.reused
+                    ? "This exact document was already processed, so its existing analysis was reused."
+                    : "Uploaded and queued for processing."
+            );
         } catch (err) {
             setStatus("error");
             setMessage(err.message || "Upload failed.");
         }
     };
 
-    const reset = () => { setFile(null); setStatus(null); setMessage(""); };
+    const reset = () => { setFile(null); setStatus(null); setMessage(""); setDocumentId(null); };
 
     return (
         <>
@@ -55,7 +62,7 @@ export default function Upload() {
                             <div className="drop-icon">📄</div>
                             <p className="drop-title">Drop your document here</p>
                             <p className="drop-sub">or <span className="drop-link">browse files</span></p>
-                            <p className="drop-formats">Supported: PDF, TXT, DOC, DOCX</p>
+                            <p className="drop-formats">Supported: PDF, DOCX (max 25 MB, 300 pages)</p>
                         </label>
                     )}
 
@@ -90,6 +97,11 @@ export default function Upload() {
                                 <button className="btn btn-primary" onClick={() => navigate("/documents")}>
                                     View Documents
                                 </button>
+                                {documentId && (
+                                    <button className="btn btn-secondary" onClick={() => navigate(`/summary/${documentId}`)}>
+                                        Open Document
+                                    </button>
+                                )}
                                 <button className="btn btn-secondary" onClick={reset}>
                                     Upload Another
                                 </button>
@@ -115,10 +127,10 @@ export default function Upload() {
                         <h3 className="section-title">What happens next?</h3>
                         <div className="tips-list">
                             {[
-                                { n: "1", t: "Document Ingestion", d: "Your file is securely stored and chunked for vector search." },
-                                { n: "2", t: "Clause Extraction", d: "AI identifies parties, termination clauses, indemnity terms, and more." },
-                                { n: "3", t: "Risk Analysis", d: "Red-flag engine runs against industry playbooks to detect issues." },
-                                { n: "4", t: "Summary Generation", d: "A concise executive summary is generated for review." },
+                                { n: "1", t: "Queued for Ingestion", d: "Stored in object storage and queued on Redis, so processing survives a restart." },
+                                { n: "2", t: "Structure-Aware Chunking", d: "Split on real section boundaries, keeping section numbers so citations can be checked." },
+                                { n: "3", t: "Clause Extraction", d: "Runs once here, not per query, and is persisted so every later answer reads the same clauses." },
+                                { n: "4", t: "Ready to Query", d: "Status flips to Ready. Analysis only runs against fully ingested documents." },
                             ].map((tip) => (
                                 <div key={tip.n} className="tip-item">
                                     <div className="tip-num">{tip.n}</div>
