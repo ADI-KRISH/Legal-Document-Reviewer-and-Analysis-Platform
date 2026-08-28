@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from system.config import get_cheap_llm
 from system.envelope import agent_step
-from system.guardrails.citations import check_clause_existence
+from system.guardrails.citations import check_clause_correspondence
 
 log = logging.getLogger("agents.negotiation")
 
@@ -84,15 +84,19 @@ class Negotiation_Agent:
     def negotiate(self, clauses_json, risk_json) -> dict:
         result = self.chain.invoke({"clauses_json": clauses_json, "risk_json": risk_json})
 
-        refs = [a.clause_id for a in result.amendments]
-        _, unverified = check_clause_existence(refs, clauses_json)
-        unverified_set = set(unverified)
-        for a in result.amendments:
-            a.verified = a.clause_id not in unverified_set
+        # Same correspondence rule as risk: a rewrite offered against the wrong
+        # clause is worse than no rewrite, because it reads as authoritative.
+        pairs = [(a.clause_id, a.clause_reference) for a in result.amendments]
+        _, problems = check_clause_correspondence(pairs, clauses_json)
+        bad = {p["clause_id"] for p in problems}
 
-        if unverified:
-            log.info("negotiation_clause_refs_unresolved", extra={"references": unverified})
+        for a in result.amendments:
+            a.verified = a.clause_id not in bad
+
+        if problems:
+            log.info("negotiation_clause_refs_rejected", extra={"problems": problems})
 
         payload = result.model_dump()
-        payload["unverified_clause_references"] = unverified
+        payload["unverified_clause_references"] = sorted(bad)
+        payload["clause_citation_problems"] = problems
         return payload

@@ -5,8 +5,9 @@ citations.py — Output guardrails that verify grounding in code.
 citation must resolve to a retrieved chunk or it is dropped" is an invariant it
 cannot violate. These run post-generation, before anything reaches the user.
 
-  validate_citations     — a cited chunk_id must exist in what was retrieved
-  check_clause_existence — a referenced clause must exist in clauses_json
+  validate_citations          — a cited chunk_id must exist in what was retrieved
+  check_clause_existence      — a referenced clause must exist in clauses_json
+  check_clause_correspondence — the cited clause_id must BE the clause named
 """
 
 import logging
@@ -116,6 +117,91 @@ def check_clause_existence(references: list, clauses_json) -> tuple:
             log.info("clause_reference_unresolved", extra={"reference": ref})
 
     return verified, unverified
+
+
+MISATTRIBUTED_NOTE = (
+    "unverified — the cited clause_id is a different clause from the one this "
+    "finding names"
+)
+
+
+def _sections_of(clauses_json) -> list:
+    if isinstance(clauses_json, dict):
+        return clauses_json.get("sections") or []
+    if isinstance(clauses_json, list):
+        return clauses_json
+    return []
+
+
+def check_clause_correspondence(pairs, clauses_json) -> tuple:
+    """
+    Verify a cited clause_id is the clause the finding actually names.
+
+    Existence is not enough. Observed in production: the model read
+    "ARTICLE 4: INTELLECTUAL PROPERTY" and filed its finding under CLS-004 —
+    deriving the id from the article number — when CLS-004 was really
+    "ARTICLE 2: OBLIGATIONS". check_clause_existence passed it, because
+    CLS-004 does exist. It was simply the wrong clause, and the reader would
+    have followed the citation to the wrong part of their contract.
+
+    `pairs` is [(clause_id, clause_reference), ...]. Returns
+    (ok_ids, problems) where each problem records what was cited and what that
+    id actually is.
+
+    Deliberately conservative: a reference that resolves to NO clause is not
+    flagged here, because the model may legitimately phrase a heading
+    differently ("6.1 Injunctive Relief" for "ARTICLE 6: REMEDIES"). Only a
+    reference that resolves to a DIFFERENT real clause is a mismatch — that is
+    unambiguous, so it produces no false positives.
+    """
+    index = clause_index(clauses_json)
+    headings = {
+        sec.get("clause_id"): (sec.get("heading") or sec.get("section_ref") or "")
+        for sec in _sections_of(clauses_json)
+        if isinstance(sec, dict) and sec.get("clause_id")
+    }
+
+    ok, problems = [], []
+    for clause_id, reference in pairs or []:
+        if not clause_id:
+            continue
+
+        if clause_id not in headings:
+            problems.append(
+                {
+                    "clause_id": clause_id,
+                    "cited_as": reference or "",
+                    "actual_heading": None,
+                    "reason": "no_such_clause",
+                }
+            )
+            log.info("clause_reference_unresolved", extra={"reference": clause_id})
+            continue
+
+        target = index.get(_norm(str(reference or ""))) if reference else None
+        if target and target != clause_id:
+            problems.append(
+                {
+                    "clause_id": clause_id,
+                    "cited_as": reference,
+                    "actual_heading": headings[clause_id],
+                    "belongs_to": target,
+                    "reason": "misattributed",
+                }
+            )
+            log.warning(
+                "clause_misattributed",
+                extra={
+                    "cited_id": clause_id,
+                    "cited_as": reference,
+                    "actual_heading": headings[clause_id],
+                    "belongs_to": target,
+                },
+            )
+        else:
+            ok.append(clause_id)
+
+    return ok, problems
 
 
 def _norm(s: str) -> str:

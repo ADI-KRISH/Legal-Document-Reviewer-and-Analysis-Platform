@@ -386,6 +386,74 @@ def test_research_stays_in_its_own_channel(sqlite_repo, monkeypatch):
     assert "disclaimer" in r["risk"]["data"]           # framing applied to document-grounded output
 
 
+#: The exact clause shape that produced the misattribution in production.
+NDA_SECTIONS = [
+    {"clause_id": "CLS-004", "heading": "ARTICLE 2: OBLIGATIONS OF THE RECEIVING PARTY"},
+    {"clause_id": "CLS-005", "heading": "ARTICLE 3: TERM AND TERMINATION"},
+    {"clause_id": "CLS-006", "heading": "ARTICLE 4: INTELLECTUAL PROPERTY"},
+    {"clause_id": "CLS-008", "heading": "ARTICLE 6: REMEDIES"},
+]
+
+
+def test_a_real_but_wrong_clause_id_is_rejected():
+    """
+    Observed live: the model read "ARTICLE 4: INTELLECTUAL PROPERTY" and filed
+    the finding under CLS-004, which is really ARTICLE 2. Existence checks pass
+    it because CLS-004 exists — only correspondence catches it.
+    """
+    from system.guardrails.citations import check_clause_correspondence
+
+    ok, problems = check_clause_correspondence(
+        [("CLS-004", "ARTICLE 4: INTELLECTUAL PROPERTY")], {"sections": NDA_SECTIONS}
+    )
+
+    assert ok == []
+    assert len(problems) == 1
+    assert problems[0]["reason"] == "misattributed"
+    assert problems[0]["belongs_to"] == "CLS-006"
+    assert problems[0]["actual_heading"] == "ARTICLE 2: OBLIGATIONS OF THE RECEIVING PARTY"
+
+
+def test_existence_alone_would_have_missed_it():
+    """Pins WHY the new check exists: the old one is happy with this input."""
+    from system.guardrails.citations import check_clause_existence
+
+    verified, unverified = check_clause_existence(["CLS-004"], {"sections": NDA_SECTIONS})
+    assert verified == ["CLS-004"] and unverified == []
+
+
+def test_a_correct_citation_still_passes():
+    from system.guardrails.citations import check_clause_correspondence
+
+    ok, problems = check_clause_correspondence(
+        [("CLS-008", "ARTICLE 6: REMEDIES")], {"sections": NDA_SECTIONS}
+    )
+    assert ok == ["CLS-008"] and problems == []
+
+
+def test_differently_worded_heading_is_not_a_false_positive():
+    """
+    The model may phrase a heading its own way. A reference that resolves to NO
+    clause is not evidence of misattribution, so it must not be flagged.
+    """
+    from system.guardrails.citations import check_clause_correspondence
+
+    ok, problems = check_clause_correspondence(
+        [("CLS-008", "6.1 Injunctive Relief and Specific Performance")],
+        {"sections": NDA_SECTIONS},
+    )
+    assert ok == ["CLS-008"] and problems == []
+
+
+def test_invented_clause_is_still_caught():
+    from system.guardrails.citations import check_clause_correspondence
+
+    ok, problems = check_clause_correspondence(
+        [("CLS-999", "ARTICLE 14: LIABILITY CAP")], {"sections": NDA_SECTIONS}
+    )
+    assert ok == [] and problems[0]["reason"] == "no_such_clause"
+
+
 def test_bumping_the_analysis_version_does_not_orphan_clauses(sqlite_repo, monkeypatch):
     """
     Clauses are written once at ingestion and cannot be rebuilt on the query

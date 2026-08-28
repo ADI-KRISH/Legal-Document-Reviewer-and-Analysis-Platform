@@ -18,7 +18,10 @@ from pydantic import BaseModel, Field
 
 from system.config import get_strong_llm
 from system.envelope import agent_step
-from system.guardrails.citations import check_clause_existence
+from system.guardrails.citations import (
+    MISATTRIBUTED_NOTE,
+    check_clause_correspondence,
+)
 
 log = logging.getLogger("agents.risk")
 
@@ -69,6 +72,11 @@ Analyse risk using ONLY the extracted clause JSON below.
 STRICT RULES:
 - Use ONLY information in clauses_json. Invent no clauses and no legal citations.
 - Every finding MUST reference a real clause_id from clauses_json.
+- COPY the clause_id character for character from the clause object whose text
+  you are describing. Do NOT build it from the article or section number:
+  "ARTICLE 4" is NOT necessarily CLS-004. Put that same clause object's heading,
+  copied exactly, in clause_reference. The id and the heading must come from the
+  SAME clause object, or the finding is rejected before the user sees it.
 - If something is unknown, leave the list empty.
 - Write informationally, not directively: say a clause appears one-sided and
   counsel should review it, rather than asserting what is enforceable.
@@ -100,15 +108,22 @@ class Risk_Agent:
     def analyze_risk(self, clauses_json) -> dict:
         result = self.chain.invoke({"clauses_json": clauses_json})
 
-        refs = [r.clause_id for r in result.clause_risks]
-        verified, unverified = check_clause_existence(refs, clauses_json)
-        unverified_set = set(unverified)
-        for r in result.clause_risks:
-            r.verified = r.clause_id not in unverified_set
+        # Existence alone is not enough: the model has been seen deriving
+        # clause_ids from article numbers, producing a citation that resolves
+        # to a real but WRONG clause. Correspondence catches that.
+        pairs = [(r.clause_id, r.clause_reference) for r in result.clause_risks]
+        _, problems = check_clause_correspondence(pairs, clauses_json)
+        bad = {p["clause_id"] for p in problems}
 
-        if unverified:
-            log.info("risk_clause_refs_unresolved", extra={"references": unverified})
+        for r in result.clause_risks:
+            r.verified = r.clause_id not in bad
+
+        if problems:
+            log.info("risk_clause_refs_rejected", extra={"problems": problems})
 
         payload = result.model_dump()
-        payload["unverified_clause_references"] = unverified
+        payload["unverified_clause_references"] = sorted(bad)
+        payload["clause_citation_problems"] = problems
+        if problems:
+            payload["citation_note"] = MISATTRIBUTED_NOTE
         return payload

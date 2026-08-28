@@ -66,6 +66,7 @@ Grounding is enforced **in code, not requested in a prompt**:
 | Answering when the document lacks the answer | retrieval-quality gate | `system/guardrails/retrieval.py` |
 | Fabricated grounding (bad citation) | citation validation vs retrieved chunks | `system/guardrails/citations.py` |
 | Fabricated clause ("Section 14.2") | clause-existence check vs `clauses_json` | `system/guardrails/citations.py` |
+| Citing a real but **wrong** clause | clause-correspondence: the cited id must be the clause the finding names | `system/guardrails/citations.py` |
 | Hallucinated statute/case | authority status set by code, from retrieved sources only | `system/research_agent.py` |
 | Outside knowledge posing as the contract | research kept in its own channel | `system/dags.py` |
 | Prompt injection via contract text | document text neutralised and wrapped as data | `system/guardrails/inputs.py` |
@@ -141,7 +142,7 @@ rather than failing the whole request.
 ## Tests and evals
 
 ```bash
-cd backend && .venv/Scripts/python -m pytest tests -q     # 36 tests, no network, free
+cd backend && .venv/Scripts/python -m pytest tests -q     # 42 tests, no network, free
 
 # evals need an INDEXED document
 .venv/Scripts/python -m evals.run --document-id <id> --safety --risk
@@ -162,3 +163,5 @@ golden set currently holding one labelled contract against a target of 20+.
 | `.claude/docs/guardrails.md` | Runtime safety controls |
 | `.claude/docs/evals.md` | Offline measurement |
 | `.claude/docs/scaling.md` | Capacity and bottlenecks |
+| `.claude/docs/completed.md` | What is built, and what was verified live |
+| `.claude/docs/remaining.md` | Open work and every known defect |
