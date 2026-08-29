@@ -46,6 +46,27 @@ RETRIEVAL_MAX_DISTANCE = float(os.getenv("RETRIEVAL_MAX_DISTANCE", "1.0"))
 CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "1000"))
 CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "200"))
 
+# ── Event loop ────────────────────────────────────────────────────────────────
+
+def configure_event_loop() -> None:
+    """
+    Call once, before any event loop starts, from every process entrypoint.
+
+    Windows defaults to ProactorEventLoop, which psycopg3 refuses to run async
+    on — so the LangGraph Postgres checkpointer silently degrades to in-memory
+    and durable runs stop being durable. Selector is the fix psycopg documents.
+    The only thing Proactor gives us that Selector does not is asyncio
+    subprocess support, which nothing here uses.
+
+    No-op off Windows, where Proactor does not exist and the default is fine.
+    """
+    import asyncio
+    import sys
+
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+
 # ── Caching / invalidation ────────────────────────────────────────────────────
 # Bump whenever a prompt or a model tier changes, so cached artifacts produced
 # by old logic can never leak into new results.

@@ -15,7 +15,7 @@ marked ✅ **verified live** — was run end to end against the real stack
 
 | | |
 |---|---|
-| Unit tests | **42**, no network, no cost |
+| Unit tests | **45**, no network, no cost |
 | API endpoints | 9 |
 | Agents | 7 |
 | Intents / coded DAGs | 6 intents → 5 DAGs |
@@ -34,9 +34,18 @@ request — what the user wants — and everything after that is code.
 | Piece | File | State |
 |---|---|---|
 | Intent router (fixed enum, temp 0) | `system/intent_router.py` | ✅ done |
-| Coded execution DAGs | `system/dags.py` | ✅ done |
+| Coded execution DAGs (LangGraph) | `system/dags.py` | ✅ done |
+| Durable Postgres checkpointing | `dags.get_checkpointer` | ✅ done |
 | Agent envelope | `system/envelope.py` | ✅ done |
 | Config + model tiering | `system/config.py` | ✅ done |
+
+**LangGraph, as a state machine.** The graphs are built with LangGraph and
+compiled with an `AsyncPostgresSaver`, so every superstep persists and an
+interrupted run resumes from its last completed node. The topology is
+hardcoded — nothing asks a model what to run next. ✅ Verified live: a fresh
+process read back all five node outputs of a completed run across 6
+checkpointed supersteps, from LangGraph's own `checkpoints` /
+`checkpoint_blobs` / `checkpoint_writes` tables in Postgres.
 
 **Two lanes.** Expensive work happens once at upload, so the query path stays
 fast. Clause extraction — the slow LLM step — runs in the ingestion worker and
@@ -77,8 +86,11 @@ parties identified correctly.
 | `full_review` | clauses → (risk ‖ research) → negotiate → report | ✅ done |
 | `report` | reuses `full_review` | ✅ done |
 
-Risk and research run **concurrently** under `asyncio.gather` — they have no
-data dependency. Dependency order is enforced in code, never requested in a
+Risk and research hang off `load_clauses` with no edge between them, so
+LangGraph schedules them into **one superstep** and runs them concurrently;
+`negotiate` fans them back in. A conditional edge stops the fan-out entirely
+when clauses are missing, so an un-ingested document never costs a web search.
+Dependency order is a property of the graph topology, never requested in a
 prompt.
 
 **Verified:** `full_review` completed in 27s with all four agents `ok` and
@@ -198,7 +210,7 @@ CORS-cleared, real query returned `HTTP 200` with a verified citation.
 
 ## 8. Tests, evals, CI
 
-**42 unit tests** covering the deterministic machinery — guardrails, DAG wiring,
+**45 unit tests** covering the deterministic machinery — guardrails, DAG wiring,
 chunking, the status machine, tenant isolation, model tiering, cache versioning,
 and the eval scoring logic. No network, no cost.
 

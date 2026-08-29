@@ -265,4 +265,9 @@ async def query(request: QueryRequest):
 if __name__ == "__main__":
     import uvicorn
 
+    from system.config import configure_event_loop
+
+    # Must happen before uvicorn starts a loop, or the LangGraph Postgres
+    # checkpointer cannot connect on Windows and silently falls back to memory.
+    configure_event_loop()
     uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)

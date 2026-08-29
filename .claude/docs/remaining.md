@@ -134,6 +134,7 @@ prompt during the session and never completed.
 | Redis port | `docker-compose.yml` hardcodes `6379`; it was already taken. Ran on `6380`. |
 | CORS default | `main.py` defaults to `http://localhost:5173` only. Vite falls back to `5174` when 5173 is busy, and then every browser call fails with no useful error. Now set via `CORS_ORIGINS` in `.env`. |
 | uvicorn reload | `reload=True` spawns a watcher that respawns its child, so the server survives being killed by PID and duplicate listeners accumulate. |
+| Windows event loop | psycopg 3 refuses to run async on Windows' default `ProactorEventLoop`, so the LangGraph Postgres checkpointer silently degrades to in-memory. `config.configure_event_loop()` sets the selector policy and **must be called from every process entrypoint before a loop starts**. A new entrypoint that forgets it loses durability with only a log line to say so. |
 
 ## ⚪ D7. Verification gaps
 
@@ -187,7 +188,17 @@ measurement.
 - **A gate on risk direction** — deliberately absent until the golden set is
   large enough that a threshold means something.
 
-## R4. Operational maturity
+## R4. Checkpointing is not yet used for recovery
+
+Checkpoints are written and read back correctly, but nothing *resumes* from
+them yet: `execute()` always invokes the graph from the start, and the artifact
+cache is what actually saves the repeated work. The thread id is stable per
+`(intent, file_hash)`, so resuming an interrupted run is a small change — but
+until something calls the graph with a partially-completed thread and asserts
+the finished nodes are skipped, "durable" is a property of the storage, not yet
+a behaviour of the system.
+
+## R5. Operational maturity
 
 - **No metrics or tracing.** `/health` reports queue depth; there is no
   per-agent latency, cost, or guardrail firing rate. `evals.md` notes guardrail
@@ -200,7 +211,7 @@ measurement.
 - **No migrations.** Schema is created by `init_db()`; there is no Alembic, so
   a model change against an existing database has no upgrade path.
 
-## R5. Repository hygiene
+## R6. Repository hygiene
 
 - `sample_documents/` is gitignored, but `evals/golden/sample_nda.json` declares
   `"source_file": "sample_documents/sample_nda.txt"`. A fresh clone **cannot

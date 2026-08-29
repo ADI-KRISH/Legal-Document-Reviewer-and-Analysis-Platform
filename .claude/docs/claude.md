@@ -46,7 +46,9 @@ Clause extraction is the slow, dependency-heavy LLM step. Doing it at upload mea
 
 1. User query hits the API.
 2. Intent router: one cheap LLM call, `temperature=0`, structured output constrained to a fixed enum (`qna`, `full_review`, `risk_only`, `negotiate`, `research`, `report`). It also reads contract status — if the document is still `PROCESSING`, it returns a "still processing" response rather than running agents on missing clauses.
-3. The intent maps to a coded execution DAG. Dependency order is enforced in code, not requested in a prompt.
+3. The intent maps to a coded execution DAG, built with LangGraph and compiled with a Postgres checkpointer. Dependency order is a property of the graph topology, not requested in a prompt. Every superstep is checkpointed, so an interrupted run resumes from its last completed node.
+
+`config.configure_event_loop()` must be called from every process entrypoint before an event loop starts. On Windows, psycopg 3 cannot run async on the default `ProactorEventLoop`, and without it the checkpointer silently degrades to in-memory.
 
 ### full_review DAG (the reference DAG)
 
@@ -55,7 +57,7 @@ load clauses (from Postgres)
         │
         ├──────────────┐
         ▼              ▼
-   risk agent     research agent      ← run concurrently (asyncio.gather)
+   risk agent     research agent      ← one LangGraph superstep (concurrent)
         └──────┬───────┘
                ▼
           negotiate
@@ -63,7 +65,7 @@ load clauses (from Postgres)
             report
 ```
 
-Risk and research have no data dependency on each other — both consume the extracted clauses, neither feeds the other — so they run under `asyncio.gather`. Risk analyses the extracted clause JSON, never raw document text. Research is web-based and kept strictly separate from document-grounded answers.
+Risk and research have no data dependency on each other — both consume the extracted clauses, neither feeds the other — so LangGraph schedules them into a single superstep and runs them concurrently. A conditional edge out of `load_clauses` skips the whole fan-out when clauses are missing, so an un-ingested document never costs a web search. Risk analyses the extracted clause JSON, never raw document text. Research is web-based and kept strictly separate from document-grounded answers.
 
 ## Shared stores
 
@@ -126,7 +128,7 @@ These exist in the current codebase and should be cleaned up whenever touched:
 - Hardcoded absolute `sys.path.append(r"C:/Users/.../system")` in `main.py` — remove; use the portable path computation already present.
 - Leftover `from sympy...` import in `main.py` — delete; unused and not a real dependency.
 - `get_report_agent()` references `ReportGeneratorAgent()` but imports `Report_Generator_Agent` — `NameError` on the report endpoint. Reconcile the name.
-- `build_graph()` in `state.py` is defined but never invoked; endpoints call agents directly. Route requests through the graph (as a durable state machine) or delete the dead code — don't leave both.
+- ~~`build_graph()` in `state.py` is defined but never invoked~~ — RESOLVED. Requests now route through LangGraph state machines in `dags.py`, checkpointed to Postgres. `state.py` itself is dead and pending deletion (see `remaining.md`, D5).
 - `requirements.txt` has non-existent version pins and unused deps (Streamlit, faiss, autogen). Regenerate from a working venv via `pip freeze`.
 - README describes a different stack (Flask/Gemini/Streamlit). Rewrite to match the actual stack above.
 - `docker-compose.yml` defines Postgres/Redis/MinIO that the code doesn't yet wire up (or defaults to SQLite / `BackgroundTasks`). Either wire them per this document or trim the compose file so it reflects reality.

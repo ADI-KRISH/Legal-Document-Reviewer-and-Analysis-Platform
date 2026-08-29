@@ -284,6 +284,76 @@ def test_every_intent_has_a_coded_dag():
     assert set(DAGS) == set(Intent)
 
 
+def test_full_review_is_a_langgraph_with_the_documented_topology():
+    """
+    The execution graph is a real LangGraph state machine, and its shape is the
+    one the README and architecture docs draw. If someone rewires the DAG, this
+    fails before the diagrams silently go stale.
+    """
+    from langgraph.graph.state import CompiledStateGraph
+
+    from system.dags import build_full_review_graph
+
+    compiled = build_full_review_graph()
+    assert isinstance(compiled, CompiledStateGraph)
+
+    g = compiled.get_graph()
+    assert {"load_clauses", "risk", "research", "negotiate", "report"} <= set(g.nodes)
+
+    edges = {(e.source, e.target) for e in g.edges}
+    # fan-out: clauses feeds risk AND research
+    assert ("load_clauses", "risk") in edges
+    assert ("load_clauses", "research") in edges
+    # fan-in: negotiate waits for both, then report
+    assert ("risk", "negotiate") in edges
+    assert ("research", "negotiate") in edges
+    assert ("negotiate", "report") in edges
+    # research must NOT feed negotiate's inputs by way of risk
+    assert ("research", "risk") not in edges and ("risk", "research") not in edges
+
+
+def test_risk_and_research_are_scheduled_concurrently():
+    """
+    Both hang off load_clauses with no edge between them, which is what puts
+    them in one LangGraph superstep. That concurrency is the whole reason the
+    full review is not the sum of its parts.
+    """
+    from system.dags import build_full_review_graph
+
+    edges = {(e.source, e.target) for e in build_full_review_graph().get_graph().edges}
+    sources = lambda n: {s for s, t in edges if t == n}  # noqa: E731
+
+    assert sources("risk") == sources("research") == {"load_clauses"}
+
+
+def test_research_does_not_run_when_the_document_has_no_clauses(sqlite_repo, monkeypatch):
+    """
+    Research has no data dependency on clauses, so nothing but the conditional
+    edge stops it running against an un-ingested document — spending a web
+    search on a run that cannot produce an answer.
+    """
+    import asyncio
+
+    import system.dags as dags
+    from system.intent_router import Intent
+
+    called = []
+
+    async def boom(state):
+        called.append("research")
+        raise AssertionError("research must not run without clauses")
+
+    monkeypatch.setattr(dags, "research_node", boom)
+
+    fh = sqlite_repo.file_hash(b"NOT-INGESTED")     # no clauses saved for it
+    r = asyncio.run(dags.execute(Intent.FULL_REVIEW, {"document_id": "d", "file_hash": fh}, "review"))
+
+    assert called == []
+    assert r["degraded"] is True
+    assert "clauses" in r["degraded_steps"]
+    assert r["clauses"]["status"] == "failed"
+
+
 # ── DAG behaviour ─────────────────────────────────────────────────────────────
 
 @pytest.fixture()

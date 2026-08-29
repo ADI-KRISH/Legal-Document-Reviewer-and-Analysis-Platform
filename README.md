@@ -24,6 +24,7 @@ traceable to a source.** It is built to be used on real contracts, so honest
 | Relational store | Postgres — status machine, clauses, artifact cache |
 | Queue | Redis + RQ, with retries and a dead-letter queue |
 | Object storage | MinIO / S3 for raw uploads |
+| Orchestration | LangGraph, as a durable checkpointed state machine — **not** a runtime planner |
 
 ## Two lanes
 
@@ -39,8 +40,14 @@ QUERY (sync)
 ```
 
 The LLM makes exactly **one** open-ended decision per request — what the user
-wants (a classification into a fixed enum). Everything after that is a coded,
-deterministic path. There is no runtime LLM planner.
+wants (a classification into a fixed enum). Everything after that is a
+LangGraph state machine whose topology is hardcoded. There is no runtime LLM
+planner: nothing in `dags.py` asks a model what to do next. Routing is a
+classification problem; execution is a graph problem.
+
+Every superstep is checkpointed to Postgres, so a run that dies mid-report
+resumes from its last completed node instead of re-running risk and
+negotiation.
 
 ### The `full_review` DAG
 
@@ -49,7 +56,7 @@ load clauses (Postgres)
         │
    ┌────┴────┐
    ▼         ▼
- risk    research      ← concurrent (asyncio.gather); no data dependency
+ risk    research      ← one LangGraph superstep; no data dependency
    └────┬────┘
         ▼
     negotiate
@@ -142,7 +149,7 @@ rather than failing the whole request.
 ## Tests and evals
 
 ```bash
-cd backend && .venv/Scripts/python -m pytest tests -q     # 42 tests, no network, free
+cd backend && .venv/Scripts/python -m pytest tests -q     # 45 tests, no network, free
 
 # evals need an INDEXED document
 .venv/Scripts/python -m evals.run --document-id <id> --safety --risk

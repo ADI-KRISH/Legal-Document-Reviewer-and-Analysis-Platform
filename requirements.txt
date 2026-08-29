@@ -20,6 +20,18 @@ langchain-core==1.2.18
 langchain-openai==1.1.9
 langchain-text-splitters==1.1.1
 
+# ── Orchestration ─────────────────────────────────────────────────────────────
+# LangGraph runs the execution graphs as durable checkpointed state machines.
+# It is NOT used as a runtime planner — nothing asks a model what to do next.
+langgraph==1.0.8
+langgraph-checkpoint==4.0.0
+# Checkpoints persist to Postgres, so a run that dies resumes from its last
+# completed node. The async saver needs psycopg 3 with a binary libpq and a
+# connection pool; psycopg2 (used by SQLAlchemy) cannot back it.
+langgraph-checkpoint-postgres==3.0.4
+psycopg[binary]==3.3.2
+psycopg-pool==3.3.0
+
 # ── Vector store ──────────────────────────────────────────────────────────────
 chromadb==1.5.0
 
